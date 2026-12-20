@@ -69,11 +69,27 @@ reproduce an analysis, use the CSV from a specific Git commit.
 
 ## How updates work
 
-The dataset was seeded with TSP's All Time export. Updates are imported manually
-from TSP's **All share prices** CSV exports. The updater adds missing price dates
-and refreshes overlapping dates without creating duplicates.
+The dataset was seeded with TSP's All Time export. GitHub Actions downloads the
+official **All share prices** CSV:
 
-From the repo root on macOS or Linux, merge a **5 days** or **Last 30 days** export
+- Daily at 12:17 AM Eastern: five-day update.
+- On the first day of each month at 12:37 AM Eastern: rolling 365-day
+  reconciliation (one year of published price dates).
+- On demand: run **TSP share prices** from the Actions tab and choose **365**,
+  **5**, or **all**. Manual runs audit the existing dataset and retain the
+  validated export as an artifact; they never publish changes.
+
+Scheduled runs audit the download, then recheck it against the current default
+branch before committing. They insert missing published dates or fill missing
+fund cells, preserve existing nonblank prices (including equivalent decimal
+representations), and reject conflicts, stale or truncated exports, and omissions
+of previously published dates within the reconciliation window. Conflicts are
+listed in the job log for manual review; no historical value is silently
+overwritten. Weekends, holidays, and other non-pricing days are not interpolated.
+A failed audit does not change the published CSV or README. The wider ranges
+depend on TSP continuing to expose the corresponding export options.
+
+From the repo root on macOS or Linux, merge an official export
 with Python 3:
 
 ```bash
@@ -83,7 +99,10 @@ python3 update_tsp_history.py \
 ```
 
 Replace the input path with the location of your download. The manual import
-runs without Playwright.
+runs without Playwright. For a verified 365-day reconciliation, add
+`--range 365 --reconcile` to the command. To check without modifying anything,
+use `--range 365 --audit-only` (or `--range all --audit-only` for full history).
+Use `python3 -m unittest discover -s tests -v` to run offline integrity tests.
 
 ## License and data source
 
@@ -96,3 +115,4 @@ The repository maintainer claims no ownership of the source data.
 The MIT License covers the updater script only.
 
 When publishing a price update, stage the refreshed `README.md` together with the historical CSV.
+
