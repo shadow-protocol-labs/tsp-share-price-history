@@ -3,7 +3,7 @@
 
 import argparse
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import fcntl
 import os
@@ -11,10 +11,20 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 URL = "https://www.tsp.gov/share-price-history/"
 CORE_FUNDS = {"G Fund", "F Fund", "C Fund", "S Fund", "I Fund"}
-FIVE_DAYS = re.compile(r"(?:last\s+)?5\s+days?", re.I)
+RANGE_LABELS = {
+    "5": re.compile(r"(?:last\s+)?5\s+days?", re.I),
+    "365": re.compile(r"(?:last\s+)?(?:365\s+days?|1\s+years?|12\s+months?)", re.I),
+    "all": re.compile(r"all\s+time", re.I),
+}
+HISTORY_START = date(2003, 6, 2)
+
+
+def eastern_today():
+    return datetime.now(ZoneInfo("America/New_York")).date()
 
 
 def parse_date(value: str) -> date:
@@ -24,15 +34,15 @@ def parse_date(value: str) -> date:
         return datetime.strptime(value, "%b %d, %Y").date()
 
 
-def read_prices(path: Path, *, recent: bool = False):
+def read_prices(path: Path, *, expected_range: str | None = None):
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.reader(source, strict=True)
         header = [column.strip() for column in next(reader, [])]
         funds = header[1:]
         if len(set(funds)) != len(funds) or not CORE_FUNDS.issubset(funds):
             raise ValueError(f"{path.name} has missing or duplicate fund columns.")
-        if recent and not FIVE_DAYS.fullmatch(header[0]):
-            raise ValueError(f"Expected a 5 days export, got {header[0]!r}.")
+        if expected_range and not RANGE_LABELS[expected_range].fullmatch(header[0]):
+            raise ValueError(f"Expected range {expected_range}, got {header[0]!r}.")
 
         prices = {}
         for row in reader:
@@ -62,7 +72,7 @@ def read_prices(path: Path, *, recent: bool = False):
     return funds, prices
 
 
-def download_csv(output: Path, headless: bool) -> None:
+def download_csv(output: Path, headless: bool, price_range: str = "5") -> None:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
@@ -99,18 +109,19 @@ def download_csv(output: Path, headless: bool) -> None:
         panel = page.get_by_role("tabpanel", name="All share prices")
         panel.wait_for(state="visible")
 
+        label = RANGE_LABELS[price_range]
         applied = panel.get_by_role(
-            "button", name=re.compile(r"^(?:Last\s+)?5\s+days?\b", re.I)
+            "button", name=re.compile(r"^" + label.pattern + r"\b", re.I)
         )
         if not applied.is_visible():
             # The button name includes the selected range and the dropdown icon.
             period = panel.get_by_role("button", name=re.compile(
-                r"YTD|year.to.date|last .*days?|months?|years?|all time|specific day|custom date",
+                r"YTD|year.to.date|last .*days?|\d+\s+days?|months?|years?|all time|specific day|custom date",
                 re.I,
             ))
             period.click()
             panel.locator("label").filter(
-                has_text=re.compile(r"^\s*5 days\s*$", re.I)
+                has_text=re.compile(r"^\s*(?:" + label.pattern + r")\s*$", re.I)
             ).click()
         applied.wait_for(state="visible")
 
@@ -121,20 +132,89 @@ def download_csv(output: Path, headless: bool) -> None:
         with page.expect_download(timeout=30_000) as pending:
             page.get_by_role("menuitem", name="Download CSV", exact=True).click()
         pending.value.save_as(output)
+        # Reject a stale chart or unexpected selected export, even if the UI changed.
+        _, prices = read_prices(output, expected_range=price_range)
+        validate_export_range(prices, price_range)
+
+
+def validate_export_range(prices, price_range, *, today=None):
+    today = today or eastern_today()
+    first, latest = min(prices), max(prices)
+    if latest > today or (today - latest).days > 7:
+        raise ValueError(f"Export ends on {latest}; expected recent published prices as of {today}.")
+    if price_range == "5" and (latest - first).days > 14:
+        raise ValueError(f"Five-day export spans {first} to {latest}.")
+    if price_range == "365":
+        expected = today - timedelta(days=365)
+        if abs((first - expected).days) > 7 or len(prices) < 200:
+            raise ValueError(f"365-day export has insufficient or unexpected coverage: "
+                             f"{first} to {latest}, {len(prices)} dates.")
+    if price_range == "all" and first > HISTORY_START:
+        raise ValueError(f"Full-history export starts at {first}, after {HISTORY_START}.")
+    print(f"Validated {price_range} export: {first} to {latest}, {len(prices)} dates.")
+
+
+def reconcile_prices(prices, recent_prices, *, require_coverage=False, price_range=None):
+    """Return a new merged mapping; never remove or overwrite a published value."""
+    if require_coverage and prices:
+        first, latest = min(recent_prices), max(recent_prices)
+        if max(prices) not in recent_prices:
+            raise ValueError(f"Export does not contain latest published date {max(prices)}; "
+                             "run a longer reconciliation.")
+        if price_range == "all" and first > min(prices):
+            raise ValueError("Full-history export omits the beginning of published history.")
+        coverage_start = min(first, eastern_today() - timedelta(days=365)) if price_range == "365" else first
+        absent = sorted(d for d in prices if coverage_start <= d <= latest and d not in recent_prices)
+        if absent:
+            raise ValueError("Source omitted previously published dates: " +
+                             ", ".join(map(str, absent)))
+    merged = {d: values.copy() for d, values in prices.items()}
+    conflicts, added, filled = [], [], 0
+    for price_date, values in sorted(recent_prices.items()):
+        if price_date not in merged:
+            merged[price_date] = {}
+            added.append(price_date)
+        row = merged[price_date]
+        for fund, value in values.items():
+            if not value:
+                continue  # never erase existing Lifecycle prices
+            old = row.get(fund)
+            if old and Decimal(old) != Decimal(value):
+                conflicts.append(f"{price_date} {fund}: existing={old}, source={value}")
+            elif not old:
+                if price_date in prices:
+                    filled += 1
+                row[fund] = value
+    if conflicts:
+        raise ValueError(f"{len(conflicts)} conflicting published prices; no changes made:\n" +
+                         "\n".join(conflicts))
+    print(f"Reconciliation: {len(added)} new dates, {filled} missing fund cells filled.")
+    if added:
+        print("New dates: " + ", ".join(map(str, added)))
+    return merged
 
 
 def merge_history(
-    export: Path, history: Path, candidate: Path, *, require_five_days: bool = True
+    export: Path, history: Path, candidate: Path, *,
+    price_range: str | None = None, require_coverage: bool = False,
+    audit_only: bool = False,
 ) -> bool:
-    recent_funds, recent_prices = read_prices(export, recent=require_five_days)
+    recent_funds, recent_prices = read_prices(export)
+    if price_range:
+        validate_export_range(recent_prices, price_range)
     if history.exists():
         funds, prices = read_prices(history)
     else:
         funds, prices = [], {}
-
+    if require_coverage and not prices:
+        raise ValueError("Reconciliation requires an existing historical CSV.")
     funds.extend(fund for fund in recent_funds if fund not in funds)
-    for price_date, values in recent_prices.items():
-        prices.setdefault(price_date, {}).update(values)
+    merged = reconcile_prices(prices, recent_prices, require_coverage=require_coverage,
+                              price_range=price_range)
+    if audit_only:
+        print("Audit only: historical data and README unchanged.")
+        return False
+    prices = merged
 
     with candidate.open("w", encoding="utf-8", newline="") as target:
         writer = csv.writer(target, lineterminator="\n")
@@ -168,8 +248,16 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("tsp-share-price-history.csv"))
     parser.add_argument("--input-csv", type=Path, help="Merge a local TSP CSV without opening a browser.")
     parser.add_argument("--headless", action="store_true", help="Hide the browser window.")
+    parser.add_argument("--range", choices=RANGE_LABELS, dest="price_range",
+                        help="Export range: 5 (default browser range), 365, or all.")
+    parser.add_argument("--reconcile", action="store_true",
+                        help="Require overlap and coverage against the existing history.")
+    parser.add_argument("--audit-only", action="store_true",
+                        help="Validate reconciliation without modifying history or README.")
     args = parser.parse_args()
 
+    if (args.reconcile or args.audit_only) and not args.price_range:
+        parser.error("--reconcile and --audit-only require an explicit --range.")
     history = args.output.resolve()
     try:
         if args.input_csv and args.input_csv.resolve() == history:
@@ -189,20 +277,24 @@ def main() -> int:
                         raise ValueError("Install Playwright or provide an export with --input-csv.") from None
                     export = workspace / "download.csv"
                     try:
-                        download_csv(export, args.headless)
+                        download_csv(export, args.headless, args.price_range or "5")
                     except PlaywrightError as error:
                         raise ValueError(str(error)) from error
                 changed = merge_history(
                     export, history, workspace / "merged.csv",
-                    require_five_days=args.input_csv is None,
+                    price_range=args.price_range or ("5" if args.input_csv is None else None),
+                    require_coverage=args.reconcile or args.audit_only,
+                    audit_only=args.audit_only,
                 )
             finally:
                 os.close(lock)
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"TSP update failed: {error}\n")
-    print(f"{'Updated' if changed else 'No changes to'} {history}")
+    if not args.audit_only:
+        print(f"{'Updated' if changed else 'No changes to'} {history}")
     return 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
