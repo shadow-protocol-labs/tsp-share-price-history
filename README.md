@@ -75,11 +75,18 @@ official **All share prices** CSV:
 - Daily at 12:17 AM Eastern: five-day update.
 - On the first day of each month at 12:37 AM Eastern: rolling 365-day
   reconciliation (one year of published price dates).
+- January 2 at 12:57 AM Eastern: annual full-history audit (read-only;
+  no publication, with the validated export retained for 30 days).
 - On demand: run **TSP share prices** from the Actions tab and choose **365**,
   **5**, or **all**. Manual runs audit the existing dataset and retain the
   validated export as an artifact; they never publish changes.
 
-Scheduled runs audit the download, then recheck it against the current default
+The annual audit and on-demand full-history audit report missing dates and fund
+cells in their logs for manual review, fail on conflicting prices or insufficient
+coverage, and verify that the CSV and README are unchanged. Only the daily and
+monthly schedules may publish automatically.
+
+Daily and monthly scheduled runs audit the download, then recheck it against the current default
 branch before committing. They insert missing published dates or fill missing
 fund cells, preserve existing nonblank prices (including equivalent decimal
 representations), and reject conflicts, stale or truncated exports, and omissions
@@ -103,6 +110,34 @@ runs without Playwright. For a verified 365-day reconciliation, add
 `--range 365 --reconcile` to the command. To check without modifying anything,
 use `--range 365 --audit-only` (or `--range all --audit-only` for full history).
 Use `python3 -m unittest discover -s tests -v` to run offline integrity tests.
+
+## Verified historical baseline
+
+On December 20, 2026 (Eastern time), a fresh official full-history export was
+reconciled against the corrected dataset on commit
+[`461e310bb064`](https://github.com/shadow-protocol-labs/tsp-share-price-history/commit/461e310bb06424e2cdec779e59f773a9fe63e45e).
+
+| Evidence | Result |
+| --- | --- |
+| Price date range | 2003-06-02 through 2026-12-18 |
+| Published price dates | 5,880 |
+| New dates to recover | 0 |
+| Missing fund cells to fill | 0 |
+| Conflicting published prices | 0 |
+| Offline integrity tests | 10 passed |
+| CSV and README unchanged during audit | Passed |
+| Git CSV blob SHA | `693fbc1f6facd4806d24e82be564fd9705faf3e3` |
+
+[Successful acceptance run and logs](https://github.com/shadow-protocol-labs/tsp-share-price-history/actions/runs/50700733490)
+at test commit `7b2d4f32fb973f04278aa31b10dd1fee6e1eb28e`. The test branch added
+only a read-only acceptance workflow to the baseline commit.
+
+[Historical export artifact](https://github.com/shadow-protocol-labs/tsp-share-price-history/actions/runs/50700733490/artifacts/17395644313)
+(temporary retention; ZIP SHA-256: `facd98c8c030eceff0e81c1c70b9f23306055745b84d4a15c72270939b5b922c`).
+
+The baseline identifies an immutable dataset snapshot, not a guarantee that
+TSP will never revise historical prices. Pin that commit for reproducible
+research; review future discrepancies using the audit logs and fresh exports.
 
 ## License and data source
 
