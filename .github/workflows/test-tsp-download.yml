@@ -15,6 +15,8 @@ on:
       timezone: America/New_York
     - cron: '37 0 1 * *'
       timezone: America/New_York
+    - cron: '57 0 2 1 *'
+      timezone: America/New_York
 
 concurrency:
   group: tsp-share-price-update
@@ -24,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  TSP_RANGE: ${{ github.event_name == 'workflow_dispatch' && inputs.range || github.event.schedule == '37 0 1 * *' && '365' || '5' }}
+  TSP_RANGE: ${{ github.event_name == 'workflow_dispatch' && inputs.range || github.event.schedule == '57 0 2 1 *' && 'all' || github.event.schedule == '37 0 1 * *' && '365' || '5' }}
 
 jobs:
   download:
@@ -54,15 +56,19 @@ jobs:
           name: ${{ env.TSP_RANGE == '5' && 'tsp-five-day-prices' || format('tsp-{0}-prices', env.TSP_RANGE) }}
           path: ${{ runner.temp }}/tsp/tsp-prices.csv
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ env.TSP_RANGE == 'all' && 30 || 7 }}
       - name: Audit selected export against published history
         run: |
           python update_tsp_history.py --range "${TSP_RANGE}" --audit-only \
             --input-csv "${RUNNER_TEMP}/tsp/tsp-prices.csv" \
             --output data/tsp-share-price-history.csv
 
+      - name: Verify full-history audit remains read-only
+        if: always() && env.TSP_RANGE == 'all'
+        run: git diff --exit-code -- README.md data/tsp-share-price-history.csv
+
   publish:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && (github.event.schedule == '17 0 * * *' || github.event.schedule == '37 0 1 * *')
     needs: download
     runs-on: ubuntu-latest
     timeout-minutes: 5
