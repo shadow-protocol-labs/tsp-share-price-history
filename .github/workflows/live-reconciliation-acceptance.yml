@@ -1,0 +1,51 @@
+name: Live TSP reconciliation acceptance
+on:
+  push:
+    branches:
+      - test/tsp-clean-baseline
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        range: ['all']
+    env:
+      TSP_RANGE: ${{ matrix.range }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test reconciliation safeguards
+        run: python -m unittest discover -s tests -v
+      - name: Install Chromium
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Download and validate selected export
+        run: |
+          mkdir -p "${RUNNER_TEMP}/tsp"
+          xvfb-run -a python update_tsp_history.py --range "${TSP_RANGE}" \
+            --output "${RUNNER_TEMP}/tsp/tsp-prices.csv"
+          tail -n 1 "${RUNNER_TEMP}/tsp/tsp-prices.csv" | cut -d, -f1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsp-acceptance-${{ matrix.range }}
+          path: ${{ runner.temp }}/tsp/tsp-prices.csv
+          if-no-files-found: error
+          retention-days: 7
+      - name: Audit selected export against merged history
+        run: |
+          python update_tsp_history.py --range "${TSP_RANGE}" --audit-only \
+            --input-csv "${RUNNER_TEMP}/tsp/tsp-prices.csv" \
+            --output data/tsp-share-price-history.csv
+      - name: Verify working tree remains unchanged
+        if: always()
+        run: git diff --exit-code -- README.md data/tsp-share-price-history.csv
